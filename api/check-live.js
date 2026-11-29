@@ -1,20 +1,26 @@
-// api/check.js — Gmail Live Checker API (fixed)
-// Changelog:
-// 1. Cookie lengkap (hcdn anti-bot token ikut dikirim)
-// 2. Support response NDJSON (content-type: application/x-ndjson)
-// 3. Error handler nunjukin status + potongan body asli
-// 4. Proxy opsional via env PROXY_URL (bisa isi proxy gratisan)
-// 5. Retry dengan jeda, user-agent berputar
+// api/check.js — Gmail Live Checker API (v3: auto-rotate proxy)
+// Cara pakai:
+//   1. Isi daftar proxy (satu per baris: ip:port) di proxies.txt sebelah file ini,
+//      ATAU env var PROXIES="ip:port,ip:port"
+//   2. Lokal:  node check.js email@gmail.com
+//   3. Vercel: deploy folder ini, POST /api/check-live {"emails":[...]}
+//
+// Port umum: 1080/5678/3629 = SOCKS5, 3128/8080/8181/9080/55443 = HTTP.
+// Proxy tanpa auth dulu yang didukung. Yang jalan otomatis di-cache, yang mati diskip.
+
+const fs = require('fs');
+const path = require('path');
+const net = require('net');
 
 const CONFIG = {
     URL: 'https://gmailchecklive.com/index.php',
     TOKEN: '82eb92f6',
-    // ⚠️ AMBIL ULANG dari browser kalau expired (F12 → Application → Cookies)
+    // ⚠️ AMBIL ULANG dari browser kalau expired (F12 → Application → Cookies → copy semua)
     COOKIE: 'hcdn=AQEAuNvmYARhs8j6xj3M-Jf1WZK3vtiWtvZEqpg6FAK-WCbepAtrAAAAAAAMAQDg80EGT2GPHCpxDcHYqP28AAAAeH0v3D9pqHy-VDI5OWQOZA; PHPSESSID=rta1piovt23e8tacovurj8enff; _ga=GA1.1.751171683.1795923589; _ga_4CH9LQHME3=GS2.1.s1795923588$o1$g1$t1795925218$j60$l0$h0',
     CREATOR: 'Jjoooozyy',
     CHUNK_SIZE: 100,
-    MAX_RETRIES: 3,
-    TIMEOUT_MS: 20000,
+    TIMEOUT_MS: 15000,
+    MAX_PROXY_TRIES: 30, // berapa proxy maks dicoba per chunk
 };
 
 const USER_AGENTS = [
@@ -23,23 +29,82 @@ const USER_AGENTS = [
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
 ];
 
-// ---- Proxy opsional (undici dispatcher) ----
-let dispatcher = undefined;
-async function getDispatcher() {
-    if (dispatcher !== undefined) return dispatcher;
-    const proxyUrl = process.env.PROXY_URL;
-    if (!proxyUrl) { dispatcher = null; return null; }
-    try {
-        const { ProxyAgent } = require('undici');
-        dispatcher = new ProxyAgent(proxyUrl);
-        console.log('[proxy] aktif:', proxyUrl.replace(/:\/\/.*@/, '://***@'));
-    } catch (e) {
-        console.log('[proxy] undici tidak ada, proxy diabaikan. Install: npm i undici');
-        dispatcher = null;
+// ---------- Proxy pool ----------
+let proxyList = null;
+function loadProxies() {
+    if (proxyList) return proxyList;
+    let raw = '';
+    if (process.env.PROXIES) raw = process.env.PROXIES;
+    else {
+        try { raw = fs.readFileSync(path.join(__dirname, 'proxies.txt'), 'utf8'); }
+        catch (e) { console.log('[proxy] proxies.txt tidak ketemu, pakai direct'); }
     }
-    return dispatcher;
+    proxyList = raw.split('\n').map(l => l.trim()).filter(l => /^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(l));
+    console.log(`[proxy] ${proxyList.length} proxy dimuat`);
+    return proxyList;
 }
 
+const dispatcherCache = new Map(); // "ip:port:scheme" -> dispatcher
+const deadProxies = new Set();
+
+function makeSocks5Dispatcher(host, port) {
+    const { Agent } = require('undici');
+    return new Agent({
+        connect: (opts, cb) => {
+            const sock = net.connect(port, host);
+            let stage = 0;
+            sock.setTimeout(CONFIG.TIMEOUT_MS, () => sock.destroy(new Error('socks timeout')));
+            sock.on('connect', () => sock.write(Buffer.from([0x05, 0x01, 0x00])));
+            sock.on('data', (data) => {
+                if (stage === 0) {
+                    if (data.length < 2 || data[0] !== 0x05) { sock.destroy(new Error('not socks5')); return; }
+                    stage = 1;
+                    const hb = Buffer.from(opts.hostname);
+                    const tp = Number(opts.port);
+                    sock.write(Buffer.concat([
+                        Buffer.from([0x05, 0x01, 0x00, 0x03, hb.length]),
+                        hb,
+                        Buffer.from([(tp >> 8) & 0xff, tp & 0xff]),
+                    ]));
+                } else if (stage === 1) {
+                    stage = 2;
+                    sock.removeAllListeners('data');
+                    if (data[1] !== 0x00) { sock.destroy(new Error('socks connect refused: ' + data[1])); return; }
+                    cb(null, sock); // undici yang urus TLS ke target dari sini
+                }
+            });
+            sock.on('error', (e) => { if (stage < 2) cb(e); });
+        },
+    });
+}
+
+function getDispatcher(entry) {
+    // entry: null (direct) atau {host, port, scheme}
+    if (!entry) return null;
+    const key = `${entry.host}:${entry.port}:${entry.scheme}`;
+    if (!dispatcherCache.has(key)) {
+        if (entry.scheme === 'socks5') {
+            dispatcherCache.set(key, makeSocks5Dispatcher(entry.host, entry.port));
+        } else {
+            const { ProxyAgent } = require('undici');
+            dispatcherCache.set(key, new ProxyAgent(`http://${entry.host}:${entry.port}`));
+        }
+    }
+    return dispatcherCache.get(key);
+}
+
+function nextProxy() {
+    const list = loadProxies().filter(p => !deadProxies.has(p));
+    if (list.length === 0) return null;
+    const pick = list[Math.floor(Math.random() * list.length)];
+    const [host, port] = pick.split(':');
+    // tebak scheme dari port, coba dua-duanya kalau ragu
+    const p = Number(port);
+    const scheme = (p === 1080 || p === 5678 || p === 3629 || p === 1081 || p === 1082 || p === 11080) ? 'socks5' : 'http';
+    return { host, port: p, scheme, key: pick };
+}
+
+// ---------- Helper ----------
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 function parseEmailLine(line) {
@@ -47,13 +112,10 @@ function parseEmailLine(line) {
     return m ? { email: m[0] } : null;
 }
 
-// Parse NDJSON atau JSON biasa
 function parseServerBody(text) {
     text = text.trim();
     if (!text) return null;
-    // coba JSON polos dulu
     try { return JSON.parse(text); } catch (_) {}
-    // NDJSON: ambil line terakhir yang valid
     const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
     for (let i = lines.length - 1; i >= 0; i--) {
         try { return JSON.parse(lines[i]); } catch (_) {}
@@ -61,82 +123,92 @@ function parseServerBody(text) {
     return null;
 }
 
-async function sendChunk(chunk, chunkIndex, totalChunks) {
-    for (let attempt = 1; attempt <= CONFIG.MAX_RETRIES; attempt++) {
-        const form = new FormData();
-        form.append('emails', chunk.join('\n'));
-        form.append('original_lines', chunk.join('\n'));
-        form.append('_t', CONFIG.TOKEN);
-        form.append('chunk_id', `chunk_${chunkIndex + 1}`);
-        form.append('chunk_total', totalChunks.toString());
+function buildHeaders(ua) {
+    return {
+        'Cookie': CONFIG.COOKIE,
+        'User-Agent': ua,
+        'Origin': 'https://gmailchecklive.com',
+        'Referer': CONFIG.URL,
+        'Accept': '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'same-origin',
+    };
+}
 
-        const ua = USER_AGENTS[(chunkIndex + attempt) % USER_AGENTS.length];
+// satu percobaan request via 1 jalur (direct/proxy)
+async function attempt(chunk, attemptIdx, proxyEntry) {
+    const form = new FormData();
+    form.append('emails', chunk.join('\n'));
+    form.append('original_lines', chunk.join('\n'));
+    form.append('_t', CONFIG.TOKEN);
+    form.append('chunk_id', `chunk_${attemptIdx + 1}`);
+    form.append('chunk_total', '1');
 
+    const ua = USER_AGENTS[attemptIdx % USER_AGENTS.length];
+    const disp = getDispatcher(proxyEntry);
+
+    const res = await fetch(CONFIG.URL, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(CONFIG.TIMEOUT_MS),
+        ...(disp ? { dispatcher: disp } : {}),
+        headers: buildHeaders(ua),
+    });
+    const bodyText = await res.text();
+    return { status: res.status, bodyText };
+}
+
+async function sendChunk(chunk, chunkIndex) {
+    const via = (p) => p ? `${p.host}:${p.port}(${p.scheme})` : 'direct';
+    let lastErr = null;
+
+    for (let i = 0; i < CONFIG.MAX_PROXY_TRIES; i++) {
+        const proxy = nextProxy();
         try {
-            const disp = await getDispatcher();
-            const res = await fetch(CONFIG.URL, {
-                method: 'POST',
-                body: form,
-                signal: AbortSignal.timeout(CONFIG.TIMEOUT_MS),
-                ...(disp ? { dispatcher: disp } : {}),
-                headers: {
-                    'Cookie': CONFIG.COOKIE,
-                    'User-Agent': ua,
-                    'Origin': 'https://gmailchecklive.com',
-                    'Referer': CONFIG.URL,
-                    'Accept': '*/*',
-                    'Accept-Language': 'en-US,en;q=0.9',
-                    'Sec-Fetch-Dest': 'empty',
-                    'Sec-Fetch-Mode': 'cors',
-                    'Sec-Fetch-Site': 'same-origin',
-                },
-            });
+            const { status, bodyText } = await attempt(chunk, i, proxy);
+            console.log(`[try ${i + 1}] via ${via(proxy)} -> ${status}`);
 
-            const bodyText = await res.text();
-
-            if (!res.ok) {
-                if (res.status === 429) {
-                    await sleep(2000 * attempt);
+            if (status === 200) {
+                const data = parseServerBody(bodyText);
+                if (!data) {
+                    lastErr = { error: 'PARSE_ERROR', body_hint: bodyText.slice(0, 200) };
+                    if (proxy) deadProxies.add(proxy.key);
                     continue;
                 }
-                // 403/401 = cookie expired atau kena anti-bot → retry percuma, langsung lapor
-                return {
-                    success: false,
-                    error: 'HTTP_ERROR',
-                    status: res.status,
-                    body_hint: bodyText.slice(0, 200), // ini kuncinya: lihat isi respons aslinya
-                    errorCount: chunk.length,
-                };
-            }
-
-            const data = parseServerBody(bodyText);
-            if (!data) {
-                return { success: false, error: 'PARSE_ERROR', body_hint: bodyText.slice(0, 200), errorCount: chunk.length };
-            }
-
-            if (data.success && data.results) {
-                const results = [];
-                let live = 0, dead = 0;
-                for (const [email, status] of Object.entries(data.results)) {
-                    const originalLine = chunk.find(l => {
-                        const p = parseEmailLine(l);
-                        return p && p.email === email;
-                    }) || email;
-                    results.push({ email, status: status ? 'Active' : 'Dead', full_line: originalLine });
-                    status ? live++ : dead++;
+                if (data.success && data.results) {
+                    const results = [];
+                    let live = 0, dead = 0;
+                    for (const [email, status2] of Object.entries(data.results)) {
+                        const originalLine = chunk.find(l => {
+                            const p = parseEmailLine(l);
+                            return p && p.email === email;
+                        }) || email;
+                        results.push({ email, status: status2 ? 'Active' : 'Dead', full_line: originalLine });
+                        status2 ? live++ : dead++;
+                    }
+                    return { success: true, results, live, dead, via: via(proxy) };
                 }
-                return { success: true, results, live, dead };
+                lastErr = { error: data.error || 'UNKNOWN' };
+                continue;
             }
-            return { success: false, error: data.error || 'UNKNOWN', errorCount: chunk.length };
 
-        } catch (e) {
-            if (attempt >= CONFIG.MAX_RETRIES) {
-                return { success: false, error: 'NETWORK_ERROR', detail: String(e.message || e), errorCount: chunk.length };
+            if (status === 429) { await sleep(1500); continue; }
+
+            // 403/503/dll: proxy ini kena flag atau cookie mati
+            lastErr = { error: 'HTTP_ERROR', status, body_hint: bodyText.slice(0, 200) };
+            if (proxy) deadProxies.add(proxy.key);
+            if (status === 401 || status === 403) {
+                // kalau direct 403, lanjut ke proxy; kalau proxy 403, tandai mati
             }
-            await sleep(1500 * attempt);
+        } catch (e) {
+            console.log(`[try ${i + 1}] via ${via(proxy)} -> GAGAL: ${e.message || e}`);
+            if (proxy) deadProxies.add(proxy.key);
+            lastErr = { error: 'NETWORK_ERROR', detail: String(e.message || e) };
         }
     }
-    return { success: false, error: 'MAX_RETRIES_FAILED', errorCount: chunk.length };
+    return { success: false, errorCount: chunk.length, ...lastErr };
 }
 
 module.exports = async (req, res) => {
@@ -163,14 +235,16 @@ module.exports = async (req, res) => {
     let totalLive = 0, totalDead = 0, totalError = 0;
 
     for (let i = 0; i < chunks.length; i++) {
-        const r = await sendChunk(chunks[i], i, chunks.length);
+        const r = await sendChunk(chunks[i], i);
         if (r.success) {
             totalLive += r.live;
             totalDead += r.dead;
             allResults.push(...r.results);
+            console.log(`[ok] chunk ${i + 1} via ${r.via} | live:${r.live} dead:${r.dead}`);
         } else {
             totalError += r.errorCount;
-            failedChunks.push({ chunk: i + 1, ...r, errorCount: undefined });
+            const { errorCount, ...rest } = r;
+            failedChunks.push({ chunk: i + 1, ...rest });
         }
     }
 
@@ -192,8 +266,9 @@ if (require.main === module) {
         const mockReq = { method: 'POST', body: { emails: process.argv.slice(2) } };
         const mockRes = {
             setHeader: () => {},
-            status: (c) => ({ json: (j) => console.log(JSON.stringify(j, null, 2)) }),
+            status: () => ({ json: (j) => console.log(JSON.stringify(j, null, 2)) }),
         };
         await module.exports(mockReq, mockRes);
+        process.exit(0);
     })();
 }
