@@ -1,6 +1,6 @@
 {
   "version": 2,
   "functions": {
-    "api/check.js": { "maxDuration": 60 }
+    "api/check-live.js": { "maxDuration": 60 }
   }
 }
